@@ -10,24 +10,19 @@
 #include "vn_protocol_renderer_transport.h"
 
 #include "vkr_device_memory_gen.h"
+#include <strings.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "util/anon_file.h"
 #include "vkr_physical_device.h"
 
 static bool
-vkr_get_fd_info_from_resource_info(struct vkr_context *ctx,
+vkr_get_fd_info_from_resource_info(const struct vkr_resource *res,
                                    const VkImportMemoryResourceInfoMESA *res_info,
                                    VkImportMemoryFdInfoKHR *out)
 {
-   struct vkr_resource *res = vkr_context_get_resource(ctx, res_info->resourceId);
-   if (!res) {
-      vkr_log("failed to import resource: invalid res_id %u", res_info->resourceId);
-      vkr_context_set_fatal(ctx);
-      return false;
-   }
-
    VkExternalMemoryHandleTypeFlagBits handle_type;
    switch (res->fd_type) {
    case VIRGL_RESOURCE_FD_DMABUF:
@@ -274,6 +269,64 @@ vkr_shm_alloc(uint64_t size)
    return shm;
 }
 
+/* Map the shm behind a guest-imported resource so it can be imported into the
+ * driver as host memory.  The mapping and fd are our own, so the memory stays
+ * valid if the resource is destroyed first, and exporting the memory again
+ * hands out the same shm.
+ */
+static struct vkr_shm *
+vkr_shm_import(const struct vkr_physical_device *physical_dev,
+               const struct vkr_resource *res,
+               uint64_t size)
+{
+   if (res->shm_fd < 0) {
+      vkr_log("shm resource %u has no fd to import", res->res_id);
+      return NULL;
+   }
+
+   const uint64_t alignment =
+      MAX2((uint64_t)getpagesize(), physical_dev->min_imported_host_pointer_alignment);
+   const uint64_t aligned_size = (size + alignment - 1) / alignment * alignment;
+   struct stat st;
+   if (fstat(res->shm_fd, &st) || st.st_size < 0 || (uint64_t)st.st_size < aligned_size) {
+      vkr_log("shm resource %u (%lld bytes) is too small to import %" PRIu64
+              " bytes with alignment %" PRIu64,
+              res->res_id, (long long)st.st_size, size, alignment);
+      return NULL;
+   }
+
+   struct vkr_shm *shm = calloc(1, sizeof(*shm));
+   if (!shm)
+      return NULL;
+
+   shm->fd = os_dupfd_cloexec(res->shm_fd);
+   if (shm->fd < 0) {
+      free(shm);
+      return NULL;
+   }
+
+   shm->ptr =
+      mmap(NULL, aligned_size, PROT_READ | PROT_WRITE, MAP_SHARED, shm->fd, 0);
+   if (shm->ptr == MAP_FAILED) {
+      vkr_log("failed to map shm resource %u (%s)", res->res_id, strerror(errno));
+      close(shm->fd);
+      free(shm);
+      return NULL;
+   }
+   shm->size = aligned_size;
+
+   if ((uintptr_t)shm->ptr % alignment) {
+      vkr_log("shm resource %u mapped at %p, not aligned to %" PRIu64, res->res_id,
+              shm->ptr, alignment);
+      munmap(shm->ptr, shm->size);
+      close(shm->fd);
+      free(shm);
+      return NULL;
+   }
+
+   return shm;
+}
+
 static void
 vkr_shm_free(struct vkr_shm *shm)
 {
@@ -285,11 +338,39 @@ vkr_shm_free(struct vkr_shm *shm)
    free(shm);
 }
 
-static void
-vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
-                              struct vn_command_vkAllocateMemory *args)
+static VkResult
+vkr_get_host_pointer_memory_type_bits(struct vkr_device *dev,
+                                      void *ptr,
+                                      uint32_t *out_bits)
 {
-   TRACE_FUNC();
+   VkMemoryHostPointerPropertiesEXT host_props = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
+   };
+   const VkResult ret = dev->GetMemoryHostPointerPropertiesEXT(
+      dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+      ptr, &host_props);
+   *out_bits = host_props.memoryTypeBits;
+   return ret;
+}
+
+static const char *
+vkr_device_memory_import_kind(const VkMemoryAllocateInfo *alloc_info)
+{
+   for (const VkBaseInStructure *s = alloc_info->pNext; s; s = s->pNext) {
+      if (s->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA)
+         return "resource";
+      if (s->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR)
+         return "fd";
+      if (s->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT)
+         return "host pointer";
+   }
+   return "none";
+}
+
+static void
+vkr_device_memory_allocate(struct vn_dispatch_context *dispatch,
+                           struct vn_command_vkAllocateMemory *args)
+{
    struct vkr_context *ctx = dispatch->data;
    struct vkr_device *dev = vkr_device_from_handle(args->device);
    struct vkr_physical_device *physical_dev = dev->physical_device;
@@ -301,23 +382,86 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
       return;
    }
 
-   /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR in place */
+   VkExportMemoryAllocateInfo *export_info =
+      vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
+   uint32_t valid_fd_types = 0;
+   struct vkr_shm *shm = NULL;
+   VkImportMemoryHostPointerInfoEXT local_host_import;
+
+   /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR, or
+    * into VkImportMemoryHostPointerInfoEXT for shm resources, in place
+    */
    VkImportMemoryFdInfoKHR local_import_info = { .fd = -1 };
    VkImportMemoryResourceInfoMESA *res_info = NULL;
    void *prev_of_res_info = vkr_find_prev_struct(
       alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
    if (prev_of_res_info) {
       res_info = (VkImportMemoryResourceInfoMESA *)vkr_pnext_get_next(prev_of_res_info);
-      if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
+      struct vkr_resource *res = vkr_context_get_resource(ctx, res_info->resourceId);
+      if (!res) {
+         vkr_log("failed to import resource: invalid res_id %u", res_info->resourceId);
+         vkr_context_set_fatal(ctx);
          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
          return;
       }
 
-      vkr_pnext_set_next(prev_of_res_info, &local_import_info);
-   }
+      if (res->fd_type == VIRGL_RESOURCE_FD_SHM && physical_dev->is_dma_buf_emulated) {
+         /* What the guest sees as a dma_buf is shm here (memory exported by
+          * this or another context, or created by the VMM).  The driver
+          * cannot import an fd, so map the shm and import it as host memory.
+          */
+         shm = vkr_shm_import(physical_dev, res, alloc_info->allocationSize);
+         if (!shm) {
+            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            return;
+         }
 
-   VkExportMemoryAllocateInfo *export_info =
-      vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
+         uint32_t type_bits;
+         args->ret = vkr_get_host_pointer_memory_type_bits(dev, shm->ptr, &type_bits);
+         if (args->ret == VK_SUCCESS && !type_bits) {
+            vkr_log("shm resource %u cannot be imported as host memory",
+                    res_info->resourceId);
+            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+         }
+         if (args->ret != VK_SUCCESS) {
+            vkr_shm_free(shm);
+            return;
+         }
+         if (!(type_bits & (1u << mem_type_index))) {
+            /* Only the driver memory type changes; the guest keeps seeing the
+             * memory type it asked for.
+             */
+            alloc_info->memoryTypeIndex = ffs(type_bits) - 1;
+            vkr_log("shm resource %u imported with memory type %u instead of %u",
+                    res_info->resourceId, alloc_info->memoryTypeIndex, mem_type_index);
+         }
+
+         local_host_import = (VkImportMemoryHostPointerInfoEXT){
+            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+            .pNext = res_info->pNext,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+            .pHostPointer = shm->ptr,
+         };
+         vkr_pnext_set_next(prev_of_res_info, &local_host_import);
+         alloc_info->allocationSize = shm->size;
+         valid_fd_types = 1 << VIRGL_RESOURCE_FD_SHM;
+
+         if (export_info) {
+            /* the memory is shm-backed; the guest's dma_buf export is emulated */
+            void *prev_of_export_info = vkr_find_prev_struct(
+               alloc_info, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
+            vkr_pnext_set_next(prev_of_export_info, export_info->pNext);
+            export_info = NULL;
+         }
+      } else {
+         if (!vkr_get_fd_info_from_resource_info(res, res_info, &local_import_info)) {
+            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            return;
+         }
+
+         vkr_pnext_set_next(prev_of_res_info, &local_import_info);
+      }
+   }
 
    /* track if driver has requested export allocation */
    const bool might_export = export_info && export_info->handleTypes;
@@ -335,12 +479,9 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
     */
    const uint32_t property_flags =
       physical_dev->memory_properties.memoryTypes[mem_type_index].propertyFlags;
-   uint32_t valid_fd_types = 0;
    int udmabuf_fd = -1;
    void *gbm_bo = NULL;
-   struct vkr_shm *shm = NULL;
    VkExportMemoryAllocateInfo local_export_info;
-   VkImportMemoryHostPointerInfoEXT local_host_import;
 
    /* Importing host memory is the only way this host can hand memory out as an
     * fd, so it has to cover everything the guest may want an fd for: host
@@ -374,13 +515,9 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
          return;
       }
 
-      VkMemoryHostPointerPropertiesEXT host_props = {
-         .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
-      };
-      args->ret = dev->GetMemoryHostPointerPropertiesEXT(
-         dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-         shm->ptr, &host_props);
-      if (args->ret == VK_SUCCESS && !(host_props.memoryTypeBits & (1u << mem_type_index))) {
+      uint32_t type_bits;
+      args->ret = vkr_get_host_pointer_memory_type_bits(dev, shm->ptr, &type_bits);
+      if (args->ret == VK_SUCCESS && !(type_bits & (1u << mem_type_index))) {
          vkr_log("host memory import is unsupported for memory type %u", mem_type_index);
          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
       }
@@ -505,6 +642,38 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
 }
 
 static void
+vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+                              struct vn_command_vkAllocateMemory *args)
+{
+   TRACE_FUNC();
+   struct vkr_context *ctx = dispatch->data;
+
+   /* captured before the allocate info is rewritten */
+   const VkMemoryAllocateInfo *alloc_info = args->pAllocateInfo;
+   const VkDeviceSize size = alloc_info->allocationSize;
+   const uint32_t mem_type_index = alloc_info->memoryTypeIndex;
+   const char *import_kind = vkr_device_memory_import_kind(alloc_info);
+   const VkImportMemoryResourceInfoMESA *res_info =
+      vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
+   const uint32_t res_id = res_info ? res_info->resourceId : 0;
+   const VkExportMemoryAllocateInfo *export_info =
+      vkr_find_struct(alloc_info->pNext, VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO);
+   const VkExternalMemoryHandleTypeFlags export_types =
+      export_info ? export_info->handleTypes : 0;
+
+   args->ret = VK_SUCCESS;
+   vkr_device_memory_allocate(dispatch, args);
+
+   if (args->ret != VK_SUCCESS) {
+      const struct vkr_resource *res = res_id ? vkr_context_get_resource(ctx, res_id) : NULL;
+      vkr_log("vkAllocateMemory failed: VkResult %d, size %" PRIu64
+              ", memory type %u, import %s (res %u fd_type %d), export types 0x%x",
+              args->ret, (uint64_t)size, mem_type_index, import_kind, res_id,
+              res ? (int)res->fd_type : -1, export_types);
+   }
+}
+
+static void
 vkr_dispatch_vkFreeMemory(struct vn_dispatch_context *dispatch,
                           struct vn_command_vkFreeMemory *args)
 {
@@ -561,6 +730,25 @@ vkr_dispatch_vkGetMemoryResourcePropertiesMESA(
    if (!res) {
       vkr_log("failed to query resource props: invalid res_id %u", args->resourceId);
       vkr_context_set_fatal(ctx);
+      return;
+   }
+
+   if (res->fd_type == VIRGL_RESOURCE_FD_SHM && dev->physical_device->is_dma_buf_emulated) {
+      /* imported as host memory by vkAllocateMemory; res->u.data is a page
+       * aligned mapping of the same shm
+       */
+      uint32_t type_bits;
+      args->ret = vkr_get_host_pointer_memory_type_bits(dev, res->u.data, &type_bits);
+      if (args->ret != VK_SUCCESS)
+         return;
+
+      args->pMemoryResourceProperties->memoryTypeBits = type_bits;
+
+      VkMemoryResourceAllocationSizePropertiesMESA *alloc_size_props =
+         vkr_find_struct(args->pMemoryResourceProperties->pNext,
+                         VK_STRUCTURE_TYPE_MEMORY_RESOURCE_ALLOCATION_SIZE_PROPERTIES_MESA);
+      if (alloc_size_props)
+         alloc_size_props->allocationSize = res->size;
       return;
    }
 

@@ -158,11 +158,19 @@ vkr_physical_device_init_id_properties(struct vkr_physical_device *physical_dev)
 
    VkPhysicalDevice handle = physical_dev->base.handle.physical_device;
    physical_dev->id_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+   VkPhysicalDeviceExternalMemoryHostPropertiesEXT host_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT,
+   };
+   if (physical_dev->EXT_external_memory_host)
+      physical_dev->id_properties.pNext = &host_props;
    VkPhysicalDeviceProperties2 props2 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
       .pNext = &physical_dev->id_properties
    };
    vk->GetPhysicalDeviceProperties2(handle, &props2);
+   physical_dev->id_properties.pNext = NULL;
+   physical_dev->min_imported_host_pointer_alignment =
+      host_props.minImportedHostPointerAlignment;
 }
 
 static void
