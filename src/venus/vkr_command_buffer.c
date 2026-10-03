@@ -142,9 +142,20 @@ vkr_dispatch_vkEndCommandBuffer(UNUSED struct vn_dispatch_context *dispatch,
 }
 
 static void
-vkr_dispatch_vkCmdBindPipeline(UNUSED struct vn_dispatch_context *dispatch,
+vkr_dispatch_vkCmdBindPipeline(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdBindPipeline *args)
 {
+   /* An unknown pipeline id already failed the lookup, but VK_NULL_HANDLE
+    * decodes to no object without an error.  The guest gets there after a
+    * pipeline creation failed (vkr_pipeline_add_array drops the object), and
+    * the driver must not see it: MoltenVK dereferences the pipeline.
+    */
+   if (!args->pipeline) {
+      vkr_log("vkCmdBindPipeline with VK_NULL_HANDLE pipeline");
+      vkr_context_set_fatal(dispatch->data);
+      return;
+   }
+
    VKR_CMD_CALL(CmdBindPipeline, args, args->pipelineBindPoint, args->pipeline);
 }
 
