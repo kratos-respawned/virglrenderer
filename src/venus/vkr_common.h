@@ -41,6 +41,16 @@
 
 #define VKR_DEBUG(category) (unlikely(vkr_debug_flags & VKR_DEBUG_##category))
 
+/* steamac: Venus commands dispatched (virgl_steamac_cmd_count), counted as each command is
+ * decoded (before it runs, so a command that blocks still shows up). */
+extern atomic_uint_fast64_t vkr_dispatch_count;
+
+static inline void
+vkr_note_dispatch(void)
+{
+   atomic_fetch_add_explicit(&vkr_dispatch_count, 1, memory_order_relaxed);
+}
+
 /* define a type-safe cast function */
 #define VKR_DEFINE_OBJECT_CAST(vkr_type, vk_enum, vk_type)                               \
    static inline struct vkr_##vkr_type *vkr_##vkr_type##_from_handle(vk_type handle)     \
