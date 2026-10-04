@@ -145,10 +145,12 @@ static void
 vkr_dispatch_vkCmdBindPipeline(struct vn_dispatch_context *dispatch,
                                struct vn_command_vkCmdBindPipeline *args)
 {
-   /* An unknown pipeline id already failed the lookup, but VK_NULL_HANDLE
-    * decodes to no object without an error.  The guest gets there after a
-    * pipeline creation failed (vkr_pipeline_add_array drops the object), and
-    * the driver must not see it: MoltenVK dereferences the pipeline.
+   /* An unknown pipeline id fails the object lookup and sets the decoder
+    * fatal.  A pipeline whose creation failed on the host is a placeholder
+    * (see vkr_pipeline_add): its driver handle is VK_NULL_HANDLE, and the
+    * driver skips draws while it is bound.  Id 0, though, decodes to no
+    * object without an error: the guest bound VK_NULL_HANDLE itself, which is
+    * invalid usage.
     */
    if (!args->pipeline) {
       vkr_log("vkCmdBindPipeline with VK_NULL_HANDLE pipeline");
