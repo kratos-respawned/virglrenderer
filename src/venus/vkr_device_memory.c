@@ -13,10 +13,13 @@
 #include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "util/anon_file.h"
+#include "vkr_device.h"
 #include "vkr_physical_device.h"
+#include "vkr_queue.h"
 
 static bool
 vkr_get_fd_info_from_resource_info(const struct vkr_resource *res,
@@ -799,10 +802,122 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
       vkr_dispatch_vkGetMemoryResourcePropertiesMESA;
 }
 
+/* release batching: one marker per queue per batch */
+#define VKR_SHM_RELEASE_BATCH_NS (2 * 1000 * 1000)
+#define VKR_SHM_RELEASE_BATCH_SIZE ((size_t)64 << 20)
+
+static int64_t
+vkr_shm_release_now_ns(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static void
+vkr_shm_free_list(struct list_head *shms)
+{
+   list_for_each_entry_safe (struct vkr_shm, shm, shms, head)
+      vkr_shm_free(shm);
+   list_inithead(shms);
+}
+
+/* Hand the pending shm to the queues: each gets a marker after what it has
+ * been submitted so far, and the shm is unmapped when all markers completed.
+ * Unless forced, pending shm is batched for VKR_SHM_RELEASE_BATCH_NS or up to
+ * VKR_SHM_RELEASE_BATCH_SIZE.  Called after frees and submissions.
+ */
+void
+vkr_device_flush_shm_releases(struct vkr_device *dev, bool force)
+{
+   mtx_lock(&dev->shm_release.mutex);
+   if (list_is_empty(&dev->shm_release.pending)) {
+      mtx_unlock(&dev->shm_release.mutex);
+      return;
+   }
+   const int64_t now = vkr_shm_release_now_ns();
+   if (!force && now - dev->shm_release.last_flush_ns < VKR_SHM_RELEASE_BATCH_NS &&
+       dev->shm_release.pending_size < VKR_SHM_RELEASE_BATCH_SIZE) {
+      mtx_unlock(&dev->shm_release.mutex);
+      return;
+   }
+
+   struct vkr_shm_release *release = malloc(sizeof(*release));
+   if (!release) {
+      mtx_unlock(&dev->shm_release.mutex);
+      return;
+   }
+   release->device = dev;
+   list_inithead(&release->shms);
+   list_splicetail(&dev->shm_release.pending, &release->shms);
+   list_inithead(&dev->shm_release.pending);
+   dev->shm_release.pending_size = 0;
+   dev->shm_release.last_flush_ns = now;
+
+   /* one reference for this function, released below */
+   release->pending_queues = 1;
+   list_for_each_entry (struct vkr_queue, queue, &dev->queues, base.track_head)
+      release->pending_queues++;
+   mtx_unlock(&dev->shm_release.mutex);
+
+   /* The markers are submitted outside the lock.  Queues are only removed at
+    * device destruction, which does not race with frees or submissions.
+    */
+   list_for_each_entry (struct vkr_queue, queue, &dev->queues, base.track_head) {
+      if (!vkr_queue_submit_shm_release(queue, release))
+         vkr_shm_release_complete_queue(release);
+   }
+   vkr_shm_release_complete_queue(release);
+}
+
+void
+vkr_shm_release_complete_queue(struct vkr_shm_release *release)
+{
+   struct vkr_device *dev = release->device;
+
+   mtx_lock(&dev->shm_release.mutex);
+   const bool done = !--release->pending_queues;
+   mtx_unlock(&dev->shm_release.mutex);
+
+   if (done) {
+      vkr_shm_free_list(&release->shms);
+      free(release);
+   }
+}
+
+/* The device is idle and about to be destroyed: nothing can use the shm
+ * anymore.  Markers still queued are retired with the queues.
+ */
+void
+vkr_device_fini_shm_releases(struct vkr_device *dev)
+{
+   mtx_lock(&dev->shm_release.mutex);
+   dev->shm_release.immediate = true;
+   vkr_shm_free_list(&dev->shm_release.pending);
+   dev->shm_release.pending_size = 0;
+   mtx_unlock(&dev->shm_release.mutex);
+}
+
 void
 vkr_device_memory_release(struct vkr_device_memory *mem)
 {
-   vkr_shm_free(mem->shm);
+   if (mem->shm) {
+      struct vkr_device *dev = mem->device;
+
+      mtx_lock(&dev->shm_release.mutex);
+      const bool immediate = dev->shm_release.immediate;
+      if (!immediate) {
+         list_addtail(&mem->shm->head, &dev->shm_release.pending);
+         dev->shm_release.pending_size += mem->shm->size;
+      }
+      mtx_unlock(&dev->shm_release.mutex);
+
+      if (immediate)
+         vkr_shm_free(mem->shm);
+      else
+         vkr_device_flush_shm_releases(dev, false);
+      mem->shm = NULL;
+   }
    if (mem->gbm_bo)
       vkr_gbm_bo_destroy(mem->gbm_bo);
    if (mem->udmabuf_fd >= 0)
