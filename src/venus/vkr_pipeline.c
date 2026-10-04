@@ -69,7 +69,40 @@ static void
 vkr_dispatch_vkCreatePipelineCache(struct vn_dispatch_context *dispatch,
                                    struct vn_command_vkCreatePipelineCache *args)
 {
-   vkr_pipeline_cache_create_and_add(dispatch->data, args);
+   struct vkr_context *ctx = dispatch->data;
+   struct vkr_device *dev = vkr_device_from_handle(args->device);
+
+   struct vkr_pipeline_cache *obj = vkr_context_alloc_object(
+      ctx, sizeof(*obj), VK_OBJECT_TYPE_PIPELINE_CACHE, args->pPipelineCache);
+   if (!obj) {
+      args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
+      return;
+   }
+
+   /* Venus creates pipeline caches asynchronously, so a failure here kills the
+    * context at the next use of the cache.  Initial data is only a hint, and
+    * the driver may reject it (MoltenVK fails the cache when cached MSL does
+    * not compile): create the cache empty instead.
+    */
+   if (vkr_pipeline_cache_create_driver_handle(ctx, args, obj) != VK_SUCCESS &&
+       args->pCreateInfo->initialDataSize) {
+      vkr_log("pipeline cache %" PRIu64 ": initial data (%zu bytes) rejected by the "
+              "driver (VkResult %d), creating it empty",
+              obj->base.id, args->pCreateInfo->initialDataSize, args->ret);
+
+      VkPipelineCacheCreateInfo empty_info = *args->pCreateInfo;
+      empty_info.initialDataSize = 0;
+      empty_info.pInitialData = NULL;
+      /* args->device is the driver handle now */
+      args->ret = dev->proc_table.CreatePipelineCache(args->device, &empty_info, NULL,
+                                                      &obj->base.handle.pipeline_cache);
+   }
+   if (args->ret != VK_SUCCESS) {
+      free(obj);
+      return;
+   }
+
+   vkr_device_add_object(ctx, dev, &obj->base);
 }
 
 static void
