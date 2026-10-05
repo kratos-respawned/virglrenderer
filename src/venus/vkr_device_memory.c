@@ -521,8 +521,33 @@ vkr_device_memory_allocate(struct vn_dispatch_context *dispatch,
       uint32_t type_bits;
       args->ret = vkr_get_host_pointer_memory_type_bits(dev, shm->ptr, &type_bits);
       if (args->ret == VK_SUCCESS && !(type_bits & (1u << mem_type_index))) {
-         vkr_log("host memory import is unsupported for memory type %u", mem_type_index);
-         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+         /* Some types cannot hold host memory: lazily allocated ones (Metal memoryless),
+          * and every device-local-only type with a MoltenVK lacking PR #2834.  A type
+          * with the same properties (apart from lazy allocation) that can is just as
+          * good.  Only the driver memory type changes; the guest keeps seeing the memory
+          * type it asked for.
+          */
+         const VkMemoryPropertyFlags want =
+            property_flags & ~VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+         const VkPhysicalDeviceMemoryProperties *props = &physical_dev->memory_properties;
+         uint32_t substitute = UINT32_MAX;
+         for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
+            if ((type_bits & (1u << i)) &&
+                (props->memoryTypes[i].propertyFlags & want) == want) {
+               substitute = i;
+               break;
+            }
+         }
+         if (substitute != UINT32_MAX) {
+            alloc_info->memoryTypeIndex = substitute;
+            vkr_log("host memory import is unsupported for memory type %u; allocated "
+                    "with memory type %u",
+                    mem_type_index, substitute);
+         } else {
+            vkr_log("host memory import is unsupported for memory type %u",
+                    mem_type_index);
+            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+         }
       }
       if (args->ret != VK_SUCCESS) {
          vkr_shm_free(shm);
