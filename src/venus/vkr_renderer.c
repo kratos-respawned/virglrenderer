@@ -21,6 +21,7 @@ struct vkr_renderer_state {
 struct vkr_renderer_state vkr_state;
 
 atomic_uint_fast64_t vkr_dispatch_count;
+_Thread_local bool vkr_fatal_raised_here;
 
 VIRGL_EXPORT uint64_t
 virgl_steamac_cmd_count(void)

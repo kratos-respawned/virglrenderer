@@ -51,6 +51,14 @@ vkr_note_dispatch(void)
    atomic_fetch_add_explicit(&vkr_dispatch_count, 1, memory_order_relaxed);
 }
 
+/* steamac: whether this thread made the context fatal during the command it is
+ * dispatching (see vkr_dispatch_command).  The fatal flag is shared by the context and
+ * all its rings, so without this every thread that finishes a command after another
+ * thread set it logs "<its command> resulted in CS error", and the first such line
+ * (the one crash reports pick) often names an innocent command.
+ */
+extern _Thread_local bool vkr_fatal_raised_here;
+
 /* define a type-safe cast function */
 #define VKR_DEFINE_OBJECT_CAST(vkr_type, vk_enum, vk_type)                               \
    static inline struct vkr_##vkr_type *vkr_##vkr_type##_from_handle(vk_type handle)     \

@@ -68,7 +68,100 @@ vkr_context_remove_instance(struct vkr_context *ctx, struct vkr_instance *instan
 static void
 vkr_dispatch_debug_log(UNUSED struct vn_dispatch_context *dispatch, const char *msg)
 {
-   vkr_log(msg);
+   /* vn_dispatch_command logs "<command> resulted in CS error" whenever the shared fatal
+    * flag is set after the command, also when another thread set it meanwhile (a long
+    * vkCreateGraphicsPipelines is the usual bystander).  Only the thread that made the
+    * context fatal reports a CS error.
+    */
+   static const char cs_error[] = " resulted in CS error";
+   const size_t len = strlen(msg);
+   if (!vkr_fatal_raised_here && len > sizeof(cs_error) - 1 &&
+       !strcmp(msg + len - (sizeof(cs_error) - 1), cs_error)) {
+      vkr_log("%.*s stopped: the context went fatal on another thread",
+              (int)(len - (sizeof(cs_error) - 1)), msg);
+      return;
+   }
+
+   vkr_log("%s", msg);
+}
+
+/* The object type a vkDestroy* / vkFree* command destroys (not the device or instance,
+ * which are never created asynchronously), or VK_OBJECT_TYPE_UNKNOWN.
+ */
+static VkObjectType
+vkr_command_destroy_type(VkCommandTypeEXT cmd_type)
+{
+   switch (cmd_type) {
+   case VK_COMMAND_TYPE_vkFreeMemory_EXT:
+      return VK_OBJECT_TYPE_DEVICE_MEMORY;
+   case VK_COMMAND_TYPE_vkDestroyBuffer_EXT:
+      return VK_OBJECT_TYPE_BUFFER;
+   case VK_COMMAND_TYPE_vkDestroyBufferView_EXT:
+      return VK_OBJECT_TYPE_BUFFER_VIEW;
+   case VK_COMMAND_TYPE_vkDestroyImage_EXT:
+      return VK_OBJECT_TYPE_IMAGE;
+   case VK_COMMAND_TYPE_vkDestroyImageView_EXT:
+      return VK_OBJECT_TYPE_IMAGE_VIEW;
+   case VK_COMMAND_TYPE_vkDestroySampler_EXT:
+      return VK_OBJECT_TYPE_SAMPLER;
+   case VK_COMMAND_TYPE_vkDestroySamplerYcbcrConversion_EXT:
+      return VK_OBJECT_TYPE_SAMPLER_YCBCR_CONVERSION;
+   case VK_COMMAND_TYPE_vkDestroyFence_EXT:
+      return VK_OBJECT_TYPE_FENCE;
+   case VK_COMMAND_TYPE_vkDestroySemaphore_EXT:
+      return VK_OBJECT_TYPE_SEMAPHORE;
+   case VK_COMMAND_TYPE_vkDestroyEvent_EXT:
+      return VK_OBJECT_TYPE_EVENT;
+   case VK_COMMAND_TYPE_vkDestroyQueryPool_EXT:
+      return VK_OBJECT_TYPE_QUERY_POOL;
+   case VK_COMMAND_TYPE_vkDestroyShaderModule_EXT:
+      return VK_OBJECT_TYPE_SHADER_MODULE;
+   case VK_COMMAND_TYPE_vkDestroyPipelineCache_EXT:
+      return VK_OBJECT_TYPE_PIPELINE_CACHE;
+   case VK_COMMAND_TYPE_vkDestroyPipelineLayout_EXT:
+      return VK_OBJECT_TYPE_PIPELINE_LAYOUT;
+   case VK_COMMAND_TYPE_vkDestroyPipeline_EXT:
+      return VK_OBJECT_TYPE_PIPELINE;
+   case VK_COMMAND_TYPE_vkDestroyDescriptorSetLayout_EXT:
+      return VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT;
+   case VK_COMMAND_TYPE_vkDestroyDescriptorPool_EXT:
+      return VK_OBJECT_TYPE_DESCRIPTOR_POOL;
+   case VK_COMMAND_TYPE_vkFreeDescriptorSets_EXT:
+      return VK_OBJECT_TYPE_DESCRIPTOR_SET;
+   case VK_COMMAND_TYPE_vkDestroyDescriptorUpdateTemplate_EXT:
+      return VK_OBJECT_TYPE_DESCRIPTOR_UPDATE_TEMPLATE;
+   case VK_COMMAND_TYPE_vkDestroyFramebuffer_EXT:
+      return VK_OBJECT_TYPE_FRAMEBUFFER;
+   case VK_COMMAND_TYPE_vkDestroyRenderPass_EXT:
+      return VK_OBJECT_TYPE_RENDER_PASS;
+   case VK_COMMAND_TYPE_vkDestroyCommandPool_EXT:
+      return VK_OBJECT_TYPE_COMMAND_POOL;
+   case VK_COMMAND_TYPE_vkFreeCommandBuffers_EXT:
+      return VK_OBJECT_TYPE_COMMAND_BUFFER;
+   case VK_COMMAND_TYPE_vkDestroyAccelerationStructureKHR_EXT:
+      return VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR;
+   default:
+      return VK_OBJECT_TYPE_UNKNOWN;
+   }
+}
+
+void
+vkr_dispatch_command(struct vn_dispatch_context *dispatch)
+{
+   struct vkr_cs_decoder *dec = (struct vkr_cs_decoder *)dispatch->decoder;
+
+   vkr_note_dispatch();
+   vkr_fatal_raised_here = false;
+
+   /* peek the command type; a short stream fails in vn_dispatch_command */
+   int32_t cmd_type = -1;
+   if ((size_t)(dec->end - dec->cur) >= sizeof(cmd_type))
+      memcpy(&cmd_type, dec->cur, sizeof(cmd_type));
+   dec->lenient_type = vkr_command_destroy_type((VkCommandTypeEXT)cmd_type);
+
+   vn_dispatch_command(dispatch);
+
+   dec->lenient_type = VK_OBJECT_TYPE_UNKNOWN;
 }
 
 static void
@@ -172,10 +265,11 @@ vkr_context_submit_cmd(struct vkr_context *ctx, const void *buffer, size_t size)
    vkr_cs_decoder_set_buffer_stream(&ctx->decoder, buffer, size);
 
    while (vkr_cs_decoder_has_command(&ctx->decoder)) {
-      vkr_note_dispatch();
-      vn_dispatch_command(&ctx->dispatch);
+      vkr_dispatch_command(&ctx->dispatch);
       if (vkr_context_get_fatal(ctx)) {
-         vkr_log("submit_cmd: vn_dispatch_command failed");
+         vkr_log(vkr_fatal_raised_here
+                    ? "submit_cmd: vn_dispatch_command failed"
+                    : "submit_cmd: stopping, the context went fatal on another thread");
 
          vkr_cs_decoder_reset(&ctx->decoder);
          return false;
@@ -423,14 +517,21 @@ vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id)
    if (!res)
       return;
 
-   if (!vkr_cs_encoder_check_stream(&ctx->encoder, res))
+   /* these were silent; the fatal flag then surfaced as a CS error of whatever command
+    * a ring happened to be running
+    */
+   if (!vkr_cs_encoder_check_stream(&ctx->encoder, res)) {
+      vkr_log("resource %u destroyed while the context replies into it (CS error)", res_id);
       vkr_context_set_fatal(ctx);
+   }
 
    mtx_lock(&ctx->ring_mutex);
    list_for_each_entry_safe (struct vkr_ring, ring, &ctx->rings, head) {
       if (ring->resource == res ||
           !vkr_cs_decoder_check_stream(&ring->decoder, res) ||
           !vkr_cs_encoder_check_stream(&ring->encoder, res)) {
+         vkr_log("resource %u destroyed while ring %" PRIu64 " uses it (CS error)", res_id,
+                 ring->id);
          vkr_context_set_fatal(ctx);
 
          mtx_unlock(&ctx->ring_mutex);
