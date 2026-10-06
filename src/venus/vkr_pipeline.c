@@ -161,8 +161,9 @@ vkr_pipeline_guest_waits(const void *pnext, VkPipelineCreateFlags flags)
  * VK_NULL_HANDLE driver handle, unless the guest waits for the result: an
  * asynchronously created pipeline is in use in the guest already, and a
  * lookup failure on its id would kill the whole context.  Binding the
- * placeholder binds VK_NULL_HANDLE, with which the driver skips the draws
- * (MoltenVK does), and destroying it frees just the object.
+ * placeholder is not passed to the driver: draws and dispatches are skipped
+ * while it is bound (vkr_command_buffer.c), and destroying it frees just the
+ * object.
  *
  * The reply, if any, reports the failure with VK_NULL_HANDLE.  A guest that
  * waits only on a secondary ring (no flag says so) drops its pipeline then,
@@ -189,13 +190,6 @@ vkr_pipeline_add(struct vkr_context *ctx,
    }
 
    vkr_device_add_object(ctx, dev, &obj->base);
-}
-
-static inline bool
-vkr_pipeline_is_placeholder(VkPipeline pipeline)
-{
-   const struct vkr_pipeline *obj = vkr_pipeline_from_handle(pipeline);
-   return obj && obj->base.handle.pipeline == VK_NULL_HANDLE;
 }
 
 /* The generated vkr_*_pipeline_create_array drops every vkr_pipeline when the
