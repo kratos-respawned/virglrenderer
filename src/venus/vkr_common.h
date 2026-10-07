@@ -210,6 +210,22 @@ vkr_debug_init(void);
 void
 vkr_log(const char *fmt, ...);
 
+/* steamac: log "<what> failed: <strerror(err)>", with the soft RLIMIT_NOFILE when err is
+ * EMFILE.  Every host-visible guest allocation holds file descriptors of this process
+ * (render server and workers are threads of the VMM), so running out of them shows up
+ * as failed allocations and blob exports.
+ */
+void
+vkr_log_errno(int err, const char *what_fmt, ...) PRINTFLIKE(2, 3);
+
+/* steamac: the VkResult of an allocation that failed on a file descriptor operation */
+static inline VkResult
+vkr_result_from_errno(int err)
+{
+   return err == EMFILE || err == ENFILE ? VK_ERROR_TOO_MANY_OBJECTS
+                                         : VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
 static inline uint32_t
 vkr_api_version_cap_minor(uint32_t version, uint32_t cap)
 {

@@ -390,16 +390,22 @@ vkr_context_create_resource_from_shm(struct vkr_context *ctx,
    const uint64_t alloc_size = (blob_size + page_size - 1) & ~(page_size - 1);
 
    int fd = os_create_anonymous_file(alloc_size, "vkr-shmem");
-   if (fd < 0)
+   if (fd < 0) {
+      vkr_log_errno(errno, "creating a %" PRIu64 "-byte shm for resource %u", alloc_size,
+                    res_id);
       return false;
+   }
 
    void *mmap_ptr = mmap(NULL, alloc_size, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0);
    if (mmap_ptr == MAP_FAILED) {
+      vkr_log_errno(errno, "mapping the shm of resource %u", res_id);
       close(fd);
       return false;
    }
 
    const int res_fd = os_dupfd_cloexec(fd);
+   if (res_fd < 0)
+      vkr_log_errno(errno, "duplicating the shm fd of resource %u", res_id);
    if (res_fd < 0 ||
        !vkr_context_import_resource_internal(ctx, res_id, alloc_size,
                                              VIRGL_RESOURCE_FD_SHM, res_fd, mmap_ptr)) {
@@ -430,8 +436,11 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
    assert(!vkr_context_get_resource(ctx, res_id));
 
    struct vkr_device_memory *mem = vkr_context_get_object(ctx, blob_id);
-   if (!mem || mem->base.type != VK_OBJECT_TYPE_DEVICE_MEMORY)
+   if (!mem || mem->base.type != VK_OBJECT_TYPE_DEVICE_MEMORY) {
+      vkr_log("blob %" PRIu64 " for resource %u: %s", blob_id, res_id,
+              mem ? "not a memory object" : "no such memory (its allocation failed?)");
       return false;
+   }
 
    struct virgl_context_blob blob;
    if (!vkr_device_memory_export_blob(mem, blob_size, blob_flags, &blob))
@@ -450,6 +459,8 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
    if (blob.type == VIRGL_RESOURCE_FD_SHM) {
       mmap_ptr = mmap(NULL, blob_size, PROT_WRITE | PROT_READ, MAP_SHARED, blob.u.fd, 0);
       if (mmap_ptr == MAP_FAILED) {
+         vkr_log_errno(errno, "mapping the blob of memory %" PRIu64 " (resource %u)", blob_id,
+                       res_id);
          close(blob.u.fd);
          return false;
       }
@@ -457,6 +468,8 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
    if (mem->might_export || mmap_ptr) {
       res_fd = os_dupfd_cloexec(blob.u.fd);
       if (res_fd < 0) {
+         vkr_log_errno(errno, "duplicating the blob fd of memory %" PRIu64 " (resource %u)",
+                       blob_id, res_id);
          if (mmap_ptr)
             munmap(mmap_ptr, blob_size);
          close(blob.u.fd);

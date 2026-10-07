@@ -245,31 +245,35 @@ vkr_gbm_get_fd_info_from_allocation_info(UNUSED struct vkr_physical_device *phys
 
 #endif /* ENABLE_GBM_ALLOCATION */
 
-static struct vkr_shm *
-vkr_shm_alloc(uint64_t size)
+static VkResult
+vkr_shm_alloc(uint64_t size, struct vkr_shm **out_shm)
 {
    const size_t page_size = getpagesize();
    const size_t aligned_size = (size + page_size - 1) & ~(page_size - 1);
 
    struct vkr_shm *shm = calloc(1, sizeof(*shm));
    if (!shm)
-      return NULL;
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    shm->fd = os_create_anonymous_file(aligned_size, "vkr-host-mem");
    if (shm->fd < 0) {
+      const int err = errno;
+      vkr_log_errno(err, "creating a %zu-byte shm for host memory", aligned_size);
       free(shm);
-      return NULL;
+      return vkr_result_from_errno(err);
    }
 
    shm->ptr = mmap(NULL, aligned_size, PROT_READ | PROT_WRITE, MAP_SHARED, shm->fd, 0);
    if (shm->ptr == MAP_FAILED) {
+      vkr_log_errno(errno, "mapping a %zu-byte shm for host memory", aligned_size);
       close(shm->fd);
       free(shm);
-      return NULL;
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
    shm->size = aligned_size;
-   return shm;
+   *out_shm = shm;
+   return VK_SUCCESS;
 }
 
 /* Map the shm behind a guest-imported resource so it can be imported into the
@@ -304,6 +308,7 @@ vkr_shm_import(const struct vkr_physical_device *physical_dev,
 
    shm->fd = os_dupfd_cloexec(res->shm_fd);
    if (shm->fd < 0) {
+      vkr_log_errno(errno, "duplicating the fd of shm resource %u", res->res_id);
       free(shm);
       return NULL;
    }
@@ -512,11 +517,9 @@ vkr_device_memory_allocate(struct vn_dispatch_context *dispatch,
       }
 
       /* Allocate shm and import it as host memory. */
-      shm = vkr_shm_alloc(alloc_info->allocationSize);
-      if (!shm) {
-         args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
+      args->ret = vkr_shm_alloc(alloc_info->allocationSize, &shm);
+      if (args->ret != VK_SUCCESS)
          return;
-      }
 
       uint32_t type_bits;
       args->ret = vkr_get_host_pointer_memory_type_bits(dev, shm->ptr, &type_bits);
@@ -694,10 +697,21 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
 
    if (args->ret != VK_SUCCESS) {
       const struct vkr_resource *res = res_id ? vkr_context_get_resource(ctx, res_id) : NULL;
+      /* Venus submits vkAllocateMemory without waiting for the reply (Mesa's
+       * vn_device_memory_alloc_simple; only VN_PERF=no_async_mem_alloc waits): the guest
+       * already handed the memory to the application, and nothing in the protocol tells
+       * it the allocation failed.  Binding, mapping or exporting it references an object
+       * that does not exist, which is fatal; a stand-in object would let the GPU access
+       * memory that is not there.  Only freeing it is tolerated (vkr_dispatch_command).
+       */
       vkr_log("vkAllocateMemory failed: VkResult %d, size %" PRIu64
-              ", memory type %u, import %s (res %u fd_type %d), export types 0x%x",
+              ", memory type %u, import %s (res %u fd_type %d), export types 0x%x; memory "
+              "%" PRIu64 " does not exist and the guest, which does not wait for the "
+              "result, loses its context when it uses it",
               args->ret, (uint64_t)size, mem_type_index, import_kind, res_id,
-              res ? (int)res->fd_type : -1, export_types);
+              res ? (int)res->fd_type : -1, export_types,
+              (uint64_t)vkr_cs_handle_load_id((const void **)args->pMemory,
+                                              VK_OBJECT_TYPE_DEVICE_MEMORY));
    }
 }
 
@@ -981,13 +995,19 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
    }
 
    if (mem->shm) {
+      const int fd = os_dupfd_cloexec(mem->shm->fd);
+      if (fd < 0) {
+         vkr_log_errno(errno, "exporting memory %" PRIu64 " as a blob (dup of its shm fd)",
+                       (uint64_t)mem->base.id);
+         return false;
+      }
       mem->exported = true;
       *out_blob = (struct virgl_context_blob){
          .type = VIRGL_RESOURCE_FD_SHM,
-         .u.fd = os_dupfd_cloexec(mem->shm->fd),
+         .u.fd = fd,
          .map_info = map_info,
       };
-      return out_blob->u.fd >= 0;
+      return true;
    }
 
    const bool can_export_dma_buf = mem->valid_fd_types & (1 << VIRGL_RESOURCE_FD_DMABUF);
