@@ -64,6 +64,10 @@ struct vkr_cs_decoder {
    const struct hash_table *object_table;
    mtx_t *object_mutex;
 
+   /* Borrowed from the owning context; its decoders are destroyed first. */
+   uint32_t ctx_id;
+   const char *debug_name;
+
    bool *fatal_error;
    struct vkr_cs_decoder_temp_pool temp_pool;
 
@@ -325,14 +329,17 @@ vkr_cs_decoder_lookup_object(const struct vkr_cs_decoder *dec,
    mtx_unlock(dec->object_mutex);
    if (unlikely(!obj || obj->type != type)) {
       if (obj) {
-         vkr_log("object %" PRIu64 " has type %d, not %d", id, obj->type, type);
+         vkr_log("object %" PRIu64 " has type %d, not %d [context %u (%s)]",
+                 id, obj->type, type, dec->ctx_id, dec->debug_name);
       } else if (type == dec->lenient_type) {
          vkr_log("object %" PRIu64 " of type %d to destroy does not exist (its creation "
-                 "failed on the host); ignored",
-                 id, type);
+                 "failed on the host); ignored [context %u (%s)]",
+                 id, type, dec->ctx_id, dec->debug_name);
          return NULL;
       } else {
-         vkr_log("failed to look up object %" PRIu64 " of type %d", id, type);
+         vkr_log("failed to look up object %" PRIu64 " of type %d "
+                 "[context %u (%s)]",
+                 id, type, dec->ctx_id, dec->debug_name);
       }
       vkr_cs_decoder_set_fatal(dec);
    }

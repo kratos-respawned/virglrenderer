@@ -67,8 +67,9 @@ vkr_context_remove_instance(struct vkr_context *ctx, struct vkr_instance *instan
 }
 
 static void
-vkr_dispatch_debug_log(UNUSED struct vn_dispatch_context *dispatch, const char *msg)
+vkr_dispatch_debug_log(struct vn_dispatch_context *dispatch, const char *msg)
 {
+   const struct vkr_context *ctx = dispatch->data;
    /* vn_dispatch_command logs "<command> resulted in CS error" whenever the shared fatal
     * flag is set after the command, also when another thread set it meanwhile (a long
     * vkCreateGraphicsPipelines is the usual bystander).  Only the thread that made the
@@ -78,12 +79,14 @@ vkr_dispatch_debug_log(UNUSED struct vn_dispatch_context *dispatch, const char *
    const size_t len = strlen(msg);
    if (!vkr_fatal_raised_here && len > sizeof(cs_error) - 1 &&
        !strcmp(msg + len - (sizeof(cs_error) - 1), cs_error)) {
-      vkr_log("%.*s stopped: the context went fatal on another thread",
-              (int)(len - (sizeof(cs_error) - 1)), msg);
+      vkr_log("%.*s stopped: the context went fatal on another thread "
+              "[context %u (%s)]",
+              (int)(len - (sizeof(cs_error) - 1)), msg,
+              ctx->ctx_id, ctx->debug_name);
       return;
    }
 
-   vkr_log("%s", msg);
+   vkr_log("%s [context %u (%s)]", msg, ctx->ctx_id, ctx->debug_name);
 }
 
 /* The object type a vkDestroy* / vkFree* command destroys (not the device or instance,
