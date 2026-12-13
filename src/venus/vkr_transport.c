@@ -19,7 +19,8 @@ vkr_dispatch_vkSetReplyCommandStreamMESA(
    struct vkr_context *ctx = dispatch->data;
    struct vkr_resource *res = vkr_context_get_resource(ctx, args->pStream->resourceId);
    if (!res || res->fd_type != VIRGL_RESOURCE_FD_SHM) {
-      vkr_log("failed to set reply stream: invalid res_id %u", args->pStream->resourceId);
+      vkr_context_log_reply_resource(ctx, args->pStream->resourceId, res,
+                                     args->pStream->offset, args->pStream->size);
       vkr_context_set_fatal(ctx);
       return;
    }

@@ -7,6 +7,7 @@
 
 #include <sys/mman.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "util/anon_file.h"
@@ -300,9 +301,19 @@ vkr_context_add_resource(struct vkr_context *ctx, struct vkr_resource *res)
    assert(!_mesa_hash_table_search(ctx->resource_table, &res->res_id));
    struct hash_entry *entry =
       _mesa_hash_table_insert(ctx->resource_table, &res->res_id, res);
+   if (entry)
+      ctx->resources_attached++;
    mtx_unlock(&ctx->resource_mutex);
 
    return entry;
+}
+
+static int64_t
+vkr_context_now_ns(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
 static inline void
@@ -313,8 +324,56 @@ vkr_context_remove_resource(struct vkr_context *ctx, uint32_t res_id)
    if (likely(entry)) {
       vkr_context_free_resource(entry);
       _mesa_hash_table_remove(ctx->resource_table, entry);
+      const uint32_t slot = ctx->resources_detached++ % ARRAY_SIZE(ctx->detached);
+      ctx->detached[slot].res_id = res_id;
+      ctx->detached[slot].time_ns = vkr_context_now_ns();
    }
    mtx_unlock(&ctx->resource_mutex);
+}
+
+void
+vkr_context_log_reply_resource(struct vkr_context *ctx,
+                               uint32_t res_id,
+                               const struct vkr_resource *res,
+                               uint64_t offset,
+                               uint64_t size)
+{
+   if (res) {
+      vkr_log("failed to set reply stream: res_id %u of context %u (%s) has fd type %d, "
+              "not shm (offset %" PRIu64 ", size %" PRIu64 ")",
+              res_id, ctx->ctx_id, ctx->debug_name, (int)res->fd_type, offset, size);
+      return;
+   }
+
+   mtx_lock(&ctx->resource_mutex);
+   const uint32_t attached = ctx->resources_attached;
+   const uint32_t detached = ctx->resources_detached;
+   const uint32_t live = _mesa_hash_table_num_entries(ctx->resource_table);
+   int64_t detached_ns = -1;
+   for (uint32_t i = 0; i < ARRAY_SIZE(ctx->detached) && i < detached; i++) {
+      const uint32_t slot = (detached - 1 - i) % ARRAY_SIZE(ctx->detached);
+      if (ctx->detached[slot].res_id == res_id) {
+         detached_ns = ctx->detached[slot].time_ns;
+         break;
+      }
+   }
+   mtx_unlock(&ctx->resource_mutex);
+
+   if (detached_ns >= 0) {
+      vkr_log("failed to set reply stream: res_id %u was detached from context %u (%s) "
+              "%" PRId64 " ms ago (offset %" PRIu64 ", size %" PRIu64 "; %u attached, "
+              "%u detached, %u live)",
+              res_id, ctx->ctx_id, ctx->debug_name,
+              (vkr_context_now_ns() - detached_ns) / 1000000, offset, size, attached,
+              detached, live);
+   } else {
+      vkr_log("failed to set reply stream: res_id %u is not attached to context %u (%s) "
+              "and not among its last %u detaches (offset %" PRIu64 ", size %" PRIu64
+              "; %u attached, %u detached, %u live)",
+              res_id, ctx->ctx_id, ctx->debug_name,
+              MIN2(detached, (uint32_t)ARRAY_SIZE(ctx->detached)), offset, size,
+              attached, detached, live);
+   }
 }
 
 static bool

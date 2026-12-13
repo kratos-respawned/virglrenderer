@@ -93,6 +93,14 @@ struct vkr_context {
 
    mtx_t resource_mutex;
    struct hash_table *resource_table;
+   /* steamac: totals and the last detaches (vkr_context_remove_resource), to
+    * tell a reply stream naming a detached resource from one never attached */
+   uint32_t resources_attached;
+   uint32_t resources_detached;
+   struct {
+      uint32_t res_id;
+      int64_t time_ns;
+   } detached[16];
 
    bool cs_fatal_error;
    struct vkr_cs_encoder encoder;
@@ -155,6 +163,15 @@ vkr_context_import_resource(struct vkr_context *ctx,
 
 void
 vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id);
+
+/* Logs why res_id is not a usable reply stream of ctx: not attached (and
+ * whether it was detached recently) or not a shm resource. */
+void
+vkr_context_log_reply_resource(struct vkr_context *ctx,
+                               uint32_t res_id,
+                               const struct vkr_resource *res,
+                               uint64_t offset,
+                               uint64_t size);
 
 static inline struct vkr_resource *
 vkr_context_get_resource(struct vkr_context *ctx, uint32_t res_id)
