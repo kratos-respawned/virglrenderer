@@ -165,22 +165,29 @@ void
 vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id);
 
 /* Logs why res_id is not a usable reply stream of ctx: not attached (and
- * whether it was detached recently) or not a shm resource. */
+ * whether it was detached recently, fd_type -1) or not a shm resource. */
 void
 vkr_context_log_reply_resource(struct vkr_context *ctx,
                                uint32_t res_id,
-                               const struct vkr_resource *res,
+                               int fd_type,
                                uint64_t offset,
                                uint64_t size);
+
+/* With resource_mutex held: the resource stays alive until it is released. */
+static inline struct vkr_resource *
+vkr_context_get_resource_locked(struct vkr_context *ctx, uint32_t res_id)
+{
+   const struct hash_entry *entry = _mesa_hash_table_search(ctx->resource_table, &res_id);
+   return likely(entry) ? entry->data : NULL;
+}
 
 static inline struct vkr_resource *
 vkr_context_get_resource(struct vkr_context *ctx, uint32_t res_id)
 {
    mtx_lock(&ctx->resource_mutex);
-   const struct hash_entry *entry = _mesa_hash_table_search(ctx->resource_table, &res_id);
+   struct vkr_resource *res = vkr_context_get_resource_locked(ctx, res_id);
    mtx_unlock(&ctx->resource_mutex);
-
-   return likely(entry) ? entry->data : NULL;
+   return res;
 }
 
 static inline void
