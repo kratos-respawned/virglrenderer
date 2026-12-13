@@ -580,4 +580,9 @@ VIRGL_EXPORT int virgl_renderer_get_dev_fd(int ctx_id);
  * cheap to read from any thread. */
 VIRGL_EXPORT uint64_t virgl_steamac_cmd_count(void);
 
+/* steamac: relaxed process-wide snapshots: live VkDeviceMemory bytes/count,
+ * mapped shm bytes, and the subset awaiting GPU completion after vkFreeMemory.
+ * Byte counts are logical allocations/mappings, not unique resident pages. */
+VIRGL_EXPORT void virgl_steamac_memory_stats(uint64_t values[4]);
+
 #endif

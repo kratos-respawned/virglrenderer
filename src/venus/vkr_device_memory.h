@@ -14,6 +14,7 @@ struct vkr_shm {
    int fd;
    void *ptr;
    size_t size;
+   bool deferred;
 
    /* in vkr_device::shm_release.pending or vkr_shm_release::shms */
    struct list_head head;

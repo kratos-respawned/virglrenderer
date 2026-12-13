@@ -21,6 +21,23 @@
 #include "vkr_physical_device.h"
 #include "vkr_queue.h"
 
+/* Process-wide attribution, including render-server worker threads. These
+ * relaxed snapshots are not a coherent accounting transaction or RSS: imported
+ * memory can alias another mapping, and driver-private allocations are excluded. */
+static atomic_uint_fast64_t live_memory_bytes;
+static atomic_uint_fast64_t live_memory_count;
+static atomic_uint_fast64_t mapped_shm_bytes;
+static atomic_uint_fast64_t deferred_shm_bytes;
+
+VIRGL_EXPORT void
+virgl_steamac_memory_stats(uint64_t values[4])
+{
+   values[0] = atomic_load_explicit(&live_memory_bytes, memory_order_relaxed);
+   values[1] = atomic_load_explicit(&live_memory_count, memory_order_relaxed);
+   values[2] = atomic_load_explicit(&mapped_shm_bytes, memory_order_relaxed);
+   values[3] = atomic_load_explicit(&deferred_shm_bytes, memory_order_relaxed);
+}
+
 static bool
 vkr_get_fd_info_from_resource_info(const struct vkr_resource *res,
                                    const VkImportMemoryResourceInfoMESA *res_info,
@@ -272,6 +289,7 @@ vkr_shm_alloc(uint64_t size, struct vkr_shm **out_shm)
    }
 
    shm->size = aligned_size;
+   atomic_fetch_add_explicit(&mapped_shm_bytes, shm->size, memory_order_relaxed);
    *out_shm = shm;
    return VK_SUCCESS;
 }
@@ -332,6 +350,7 @@ vkr_shm_import(const struct vkr_physical_device *physical_dev,
       return NULL;
    }
 
+   atomic_fetch_add_explicit(&mapped_shm_bytes, shm->size, memory_order_relaxed);
    return shm;
 }
 
@@ -340,6 +359,9 @@ vkr_shm_free(struct vkr_shm *shm)
 {
    if (!shm)
       return;
+   atomic_fetch_sub_explicit(&mapped_shm_bytes, shm->size, memory_order_relaxed);
+   if (shm->deferred)
+      atomic_fetch_sub_explicit(&deferred_shm_bytes, shm->size, memory_order_relaxed);
 
    munmap(shm->ptr, shm->size);
    close(shm->fd);
@@ -670,6 +692,8 @@ vkr_device_memory_allocate(struct vn_dispatch_context *dispatch,
    mem->shm = shm;
    mem->allocation_size = alloc_info->allocationSize;
    mem->memory_type_index = mem_type_index;
+   atomic_fetch_add_explicit(&live_memory_bytes, mem->allocation_size, memory_order_relaxed);
+   atomic_fetch_add_explicit(&live_memory_count, 1, memory_order_relaxed);
 }
 
 static void
@@ -940,12 +964,16 @@ vkr_device_fini_shm_releases(struct vkr_device *dev)
 void
 vkr_device_memory_release(struct vkr_device_memory *mem)
 {
+   atomic_fetch_sub_explicit(&live_memory_bytes, mem->allocation_size, memory_order_relaxed);
+   atomic_fetch_sub_explicit(&live_memory_count, 1, memory_order_relaxed);
    if (mem->shm) {
       struct vkr_device *dev = mem->device;
 
       mtx_lock(&dev->shm_release.mutex);
       const bool immediate = dev->shm_release.immediate;
       if (!immediate) {
+         mem->shm->deferred = true;
+         atomic_fetch_add_explicit(&deferred_shm_bytes, mem->shm->size, memory_order_relaxed);
          list_addtail(&mem->shm->head, &dev->shm_release.pending);
          dev->shm_release.pending_size += mem->shm->size;
       }
