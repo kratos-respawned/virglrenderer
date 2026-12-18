@@ -31,6 +31,12 @@ struct vkr_resource {
       uint8_t *data;
    } u;
 
+   /* With fd_type shm, the shm fd behind u.data (owned), or -1.  Kept so
+    * the memory can be mapped again and imported into the driver as host
+    * memory, independent of the lifetime of this resource.
+    */
+   int shm_fd;
+
    size_t size;
 };
 
@@ -87,6 +93,14 @@ struct vkr_context {
 
    mtx_t resource_mutex;
    struct hash_table *resource_table;
+   /* steamac: totals and the last detaches (vkr_context_remove_resource), to
+    * tell a reply stream naming a detached resource from one never attached */
+   uint32_t resources_attached;
+   uint32_t resources_detached;
+   struct {
+      uint32_t res_id;
+      int64_t time_ns;
+   } detached[16];
 
    bool cs_fatal_error;
    struct vkr_cs_encoder encoder;
@@ -126,6 +140,12 @@ vkr_context_submit_fence(struct vkr_context *ctx,
 bool
 vkr_context_submit_cmd(struct vkr_context *ctx, const void *buffer, size_t size);
 
+/* Dispatch the next command of dispatch->decoder (every vn_dispatch_command goes
+ * through this).
+ */
+void
+vkr_dispatch_command(struct vn_dispatch_context *dispatch);
+
 bool
 vkr_context_create_resource(struct vkr_context *ctx,
                             uint32_t res_id,
@@ -144,20 +164,37 @@ vkr_context_import_resource(struct vkr_context *ctx,
 void
 vkr_context_destroy_resource(struct vkr_context *ctx, uint32_t res_id);
 
+/* Logs why res_id is not a usable reply stream of ctx: not attached (and
+ * whether it was detached recently, fd_type -1) or not a shm resource. */
+void
+vkr_context_log_reply_resource(struct vkr_context *ctx,
+                               uint32_t res_id,
+                               int fd_type,
+                               uint64_t offset,
+                               uint64_t size);
+
+/* With resource_mutex held: the resource stays alive until it is released. */
+static inline struct vkr_resource *
+vkr_context_get_resource_locked(struct vkr_context *ctx, uint32_t res_id)
+{
+   const struct hash_entry *entry = _mesa_hash_table_search(ctx->resource_table, &res_id);
+   return likely(entry) ? entry->data : NULL;
+}
+
 static inline struct vkr_resource *
 vkr_context_get_resource(struct vkr_context *ctx, uint32_t res_id)
 {
    mtx_lock(&ctx->resource_mutex);
-   const struct hash_entry *entry = _mesa_hash_table_search(ctx->resource_table, &res_id);
+   struct vkr_resource *res = vkr_context_get_resource_locked(ctx, res_id);
    mtx_unlock(&ctx->resource_mutex);
-
-   return likely(entry) ? entry->data : NULL;
+   return res;
 }
 
 static inline void
 vkr_context_set_fatal(struct vkr_context *ctx)
 {
    ctx->cs_fatal_error = true;
+   vkr_fatal_raised_here = true;
 }
 
 static inline bool
