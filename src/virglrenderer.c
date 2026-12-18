@@ -1022,6 +1022,16 @@ int virgl_renderer_init(void *cookie, int flags, struct virgl_renderer_callbacks
          goto fail;
       }
 
+      /* Without an internal winsys these wrappers call the client's GL
+       * callbacks directly. Venus-only clients may leave all three NULL. */
+      if (!state.winsys_initialized && !state.external_winsys_initialized &&
+          (!cbs->create_gl_context || !cbs->destroy_gl_context || !cbs->make_current)) {
+         virgl_error("OpenGL renderer requested without GL context callbacks "
+                     "(flags 0x%x); Venus-only clients must set NO_VIRGL\n", flags);
+         ret = -EINVAL;
+         goto fail;
+      }
+
       /* vrend's sync thread requires a real eventfd (it creates one
        * internally); without one, keep vrend on the poll path -- the pipe
        * fallback above is scoped to the proxy. */

@@ -30,9 +30,12 @@ struct vkr_physical_device {
    bool KHR_external_fence_fd;
 
    bool EXT_external_memory_host;
+   /* VkPhysicalDeviceExternalMemoryHostPropertiesEXT, 0 without the extension */
+   VkDeviceSize min_imported_host_pointer_alignment;
 
    VkPhysicalDeviceMemoryProperties memory_properties;
    VkPhysicalDeviceIDProperties id_properties;
+   VkDriverId driver_id;
    bool is_dma_buf_fd_export_supported;
    bool is_opaque_fd_export_supported;
    bool is_dma_buf_emulated;
